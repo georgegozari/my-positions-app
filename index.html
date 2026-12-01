@@ -219,6 +219,14 @@ table.lots th { color: var(--muted); font-weight: 500; text-align: right; paddin
 table.lots td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var(--line); }
 table.lots th:first-child, table.lots td:first-child { text-align: left; }
 
+.ptr { position: fixed; left: 50%; top: calc(env(safe-area-inset-top) + 64px); z-index: 7; transform: translate(-50%, -80px);
+  background: var(--card); color: var(--muted); box-shadow: var(--shadow); border-radius: 99px; padding: 7px 14px; font-size: 13px;
+  display: flex; align-items: center; gap: 6px; pointer-events: none; opacity: 0; }
+.ptr.ready { color: var(--accent); font-weight: 600; }
+.ptr svg { width: 16px; height: 16px; transition: transform .15s; }
+.ptr.ready svg { transform: rotate(180deg); }
+.ptr.go svg { animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .toast {
   position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom)); transform: translateX(-50%);
   background: var(--text); color: var(--card); padding: 9px 16px; border-radius: 10px; font-size: 14px;
@@ -252,6 +260,7 @@ table.lots th:first-child, table.lots td:first-child { text-align: left; }
   <div class="sheet" id="sheet"></div>
 </div>
 <div class="toast" id="toast"></div>
+<div class="ptr" id="ptr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg><span>下拉重新整理</span></div>
 
 <script>
 /* ================= 與後端溝通 ================= */
@@ -304,7 +313,7 @@ function showSetup(msg) {
   };
 }
 
-const APP_VERSION = 'v20（12/01 股利紀錄）';
+const APP_VERSION = 'v21（12/01 美股用美元顯示、下拉重新整理）';
 
 /* ================= 狀態 ================= */
 const S = {
@@ -419,6 +428,7 @@ function computeBook() {
     const fx = us ? (Number(t.fx) || fxNow() || 0) : 1;
     const px = t.price * fx;
     const cpu = (t.fee + t.tax) * fx / t.qty;
+    const cpuUsd = us ? (t.fee + t.tax) / t.qty : 0;
     let rem = t.qty;
     while (rem > 1e-9 && g.lots.length && g.lots[0].dir === -dir) {
       const lot = g.lots[0];
@@ -428,12 +438,13 @@ function computeBook() {
       realized.push({
         key: k, type: t.type, code: t.code, name: g.name, dir: lot.dir, qty: m, mult: lot.mult,
         openTime: lot.time, closeTime: t.time, openPrice: us ? lot.usd : lot.price, closePrice: t.price,
-        gross: gross, cost: cost, net: gross - cost, closeId: t.id
+        gross: gross, cost: cost, net: gross - cost, closeId: t.id,
+        netUsd: us ? (t.price - lot.usd) * m * lot.dir - (lot.cpuUsd + cpuUsd) * m : null
       });
       lot.qty -= m; rem -= m;
       if (lot.qty <= 1e-9) g.lots.shift();
     }
-    if (rem > 1e-9) g.lots.push({ id: t.id, time: t.time, dir: dir, qty: rem, price: px, usd: t.price, fx: fx, cpu: cpu, mult: t.mult || 1, marginPer: Number(t.margin) || 0 });
+    if (rem > 1e-9) g.lots.push({ id: t.id, time: t.time, dir: dir, qty: rem, price: px, usd: t.price, fx: fx, cpu: cpu, cpuUsd: cpuUsd, mult: t.mult || 1, marginPer: Number(t.margin) || 0 });
   });
   return { groups: groups, realized: realized, divs: divs };
 }
@@ -470,9 +481,20 @@ function positionOf(g, today) {
   p.cost = g.type !== '期貨' ? avg * qty + openCost : null;
   const isUS = g.type === '美股';
   if (isUS) {
+    // 美股另外用美元算一份損益（不含匯差），畫面以美元為主
     const usdVal = g.lots.reduce((s, l) => s + l.usd * l.qty, 0);
-    p.usd = { avg: usdVal / qty, last: q && q.price, chg: q && q.price && q.ref ? q.price - q.ref : null,
-      value: q && q.price ? q.price * qty : null, fx: g.lots.reduce((s, l) => s + l.fx * l.qty, 0) / qty };
+    const openUsd = g.lots.reduce((s, l) => s + l.cpuUsd * l.qty, 0);
+    const u = p.usd = { avg: usdVal / qty, last: q && q.price, chg: q && q.price && q.ref ? q.price - q.ref : null,
+      value: q && q.price ? q.price * qty : null, fx: g.lots.reduce((s, l) => s + l.fx * l.qty, 0) / qty,
+      openCost: openUsd, cost: usdVal + openUsd, net: null, today: null };
+    if (q && q.price) {
+      u.gross = (q.price - u.avg) * qty * dir;
+      u.exit = usFee(q.price * qty);
+      u.net = u.gross - openUsd - u.exit;
+      u.pct = u.cost ? u.net / u.cost : null;
+      const usToday = usNow().date;
+      u.today = g.lots.reduce((s, l) => s + (q.price - (usDateOf(l.time) === usToday ? l.usd : (q.ref || l.usd))) * l.qty * l.dir, 0);
+    }
   }
   const rate = isUS ? fxNow() : 1;
   if (q && q.price && rate) {
@@ -662,7 +684,7 @@ function render() {
 /** 各種合計：股票市值／成本、期貨名目價值／損益 */
 function totals(positions) {
   const T = { unreal: 0, today: 0, missing: 0, stockValue: 0, stockCost: 0, stockUnreal: 0, futUnreal: 0, futNotional: 0, futCount: 0, futMargin: 0, futNoMargin: 0,
-    usValue: 0, usCost: 0, usUnreal: 0, usCount: 0, usValueUsd: 0 };
+    usValue: 0, usCost: 0, usUnreal: 0, usCount: 0, usValueUsd: 0, usCostUsd: 0, usUnrealUsd: 0, usTodayUsd: 0 };
   positions.forEach(p => {
     if (p.g.type === '期貨') {
       T.futCount++;
@@ -681,6 +703,9 @@ function totals(positions) {
       T.usValueUsd += (p.usd.value || 0) * p.dir;
       T.usCost += p.cost * p.dir;
       T.usUnreal += p.net;
+      T.usCostUsd += p.usd.cost * p.dir;
+      T.usUnrealUsd += p.usd.net || 0;
+      T.usTodayUsd += p.usd.today || 0;
     } else {
       T.futUnreal += p.net;
       T.futNotional += p.value;
@@ -713,15 +738,15 @@ function renderPositions(positions) {
   const rateTxt = r => r == null ? '' : ' · ' + pct(r);
   const fRateAll = futRate(futs);
 
-  const usRate = T.usCost ? T.usUnreal / T.usCost : null;
+  const usRate = T.usCostUsd ? T.usUnrealUsd / T.usCostUsd : null;   // 美元報酬率
   // 有美股才多一個分頁；三格時報酬率放第二行，比較不擠
   const three = uss.length > 0;
-  const segBtn = (v, label, n, net, rate) => '<button data-posview="' + v + '" class="' + (view === v ? 'on' : '') + '">' + label + ' ' + n +
-    '<small class="' + cls(net) + '">' + (n ? money(net, true) + (three ? '' : rateTxt(rate)) : '—') + '</small>' +
-    (three && n && rate != null ? '<small class="' + cls(net) + '">' + pct(rate) + '</small>' : '') + '</button>';
+  const segBtn = (v, label, n, net, rate, fmt) => '<button data-posview="' + v + '" class="' + (view === v ? 'on' : '') + '">' + label + ' ' + n +
+    '<small class="' + cls(fmt ? net * 100 : net) + '">' + (n ? (fmt || money)(net, true) + (three ? '' : rateTxt(rate)) : '—') + '</small>' +
+    (three && n && rate != null ? '<small class="' + cls(fmt ? net * 100 : net) + '">' + pct(rate) + '</small>' : '') + '</button>';
   let html = '<div class="seg posview">' +
     segBtn('stock', three ? '台股' : '現股', stocks.length, sNet, stockRate) +
-    (three ? segBtn('us', '美股', uss.length, uNet, usRate) : '') +
+    (three ? segBtn('us', '美股', uss.length, T.usUnrealUsd, usRate, usd) : '') +
     segBtn('fut', '期貨', futs.length, fNet, fRateAll) +
     '</div>';
 
@@ -758,15 +783,15 @@ function renderPositions(positions) {
       (noMargin && fRate != null ? ' · 報酬率不含 ' + noMargin + ' 筆沒有保證金資料的部位' : '') +
       (list.some(p => p.marginEst) ? '<br>標「期交所估」的是依期交所公告原始保證金估算，填了實際金額就以你填的為準' : '') + '</div>';
   } else if (view === 'us') {
-    html += '<div><span>市值（台幣）</span><b>' + money(T.usValue) + '</b></div>';
-    html += '<div><span>成本（台幣）</span><b>' + money(T.usCost) + '</b></div>';
-    html += '<div><span>今日損益</span><b class="' + cls(todaySum) + '">' + money(todaySum, true) + '</b></div>';
-    html += '<div><span>未實現損益</span><b class="' + cls(net) + '">' + money(net, true) + '</b></div>';
-    html += '<div><span>報酬率</span><b class="' + cls(net) + '">' + pct(usRate) + '</b></div>';
+    const uc = n => cls(n * 100);   // 美元金額小，紅綠判斷用分
+    html += '<div><span>市值</span><b>' + usd(T.usValueUsd) + '</b></div>';
+    html += '<div><span>成本</span><b>' + usd(T.usCostUsd) + '</b></div>';
+    html += '<div><span>今日損益</span><b class="' + uc(T.usTodayUsd) + '">' + usd(T.usTodayUsd, true) + '</b></div>';
+    html += '<div><span>未實現損益</span><b class="' + uc(T.usUnrealUsd) + '">' + usd(T.usUnrealUsd, true) + '</b></div>';
+    html += '<div><span>報酬率</span><b class="' + uc(T.usUnrealUsd) + '">' + pct(usRate) + '</b></div>';
     html += '<div><span>檔數</span><b>' + list.length + ' 檔</b></div>';
-    html += '<div class="wide">美元市值 ' + usd(T.usValueUsd) + (S.fx ? ' · 匯率 ' + S.fx.rate.toFixed(3) +
-      (S.fx.ref ? '（' + (S.fx.rate >= S.fx.ref ? '+' : '') + (S.fx.rate - S.fx.ref).toFixed(3) + '）' : '') : ' · 匯率讀取中') +
-      '<br>損益以台幣計算，已含匯差（買進用當時匯率、現值用目前匯率）</div>';
+    html += '<div class="wide">換成台幣：市值 ' + money(T.usValue) + ' · 損益 <span class="' + cls(net) + '">' + money(net, true) + '</span>（含匯差）' +
+      (S.fx ? ' · 匯率 ' + S.fx.rate.toFixed(3) + (S.fx.ref ? '（' + (S.fx.rate >= S.fx.ref ? '+' : '') + (S.fx.rate - S.fx.ref).toFixed(3) + '）' : '') : ' · 匯率讀取中') + '</div>';
   } else {
     html += '<div><span>市值</span><b>' + money(T.stockValue) + '</b></div>';
     html += '<div><span>成本</span><b>' + money(T.stockCost) + '</b></div>';
@@ -799,8 +824,11 @@ function renderPositions(positions) {
     });
     return html;
   }
-  const base = view === 'us' ? T.usValue : T.stockValue;
-  list.forEach(p => html += positionCard(p, base && p.value ? p.value * p.dir / base : null));
+  const base = view === 'us' ? T.usValueUsd : T.stockValue;
+  list.forEach(p => {
+    const v = view === 'us' ? (p.usd && p.usd.value) : p.value;
+    html += positionCard(p, base && v ? v * p.dir / base : null);
+  });
   return html;
 }
 
@@ -864,14 +892,15 @@ function usCard(p, share) {
   let h = '<div class="card" data-pos="' + esc(g.key) + '">';
   h += '<div class="row"><div class="name">' + esc(g.name || g.code) + '<span class="code">' + esc(g.code) + '</span>' +
     (p.dir > 0 ? '<span class="pill long">美股</span>' : '<span class="pill short">放空</span>') + '</div>';
-  h += '<div class="pnl ' + cls(p.net) + '">' + money(p.net, true) + '</div></div>';
-  h += '<div class="row sub"><div>' + qtyText('美股', p.qty) + (share != null && isFinite(share) ? ' · 占美股 ' + (share * 100).toFixed(1) + '%' : '') + '</div><div>' + pct(p.pct) + '</div></div>';
+  h += '<div class="pnl ' + cls((u.net || 0) * 100) + '">' + usd(u.net, true) + '</div></div>';
+  h += '<div class="row sub"><div>' + qtyText('美股', p.qty) + (share != null && isFinite(share) ? ' · 占美股 ' + (share * 100).toFixed(1) + '%' : '') + '</div><div>' + pct(u.pct) + '</div></div>';
   h += '<div class="kv">';
   h += '<div><span>成本均價</span><b>' + usdPx(u.avg) + '</b></div>';
   h += '<div><span>現價（美元）</span><b class="' + cls(chg * 1000) + '">' + usdPx(u.last) +
     (chg != null ? ' <small>' + (chg > 0 ? '▲' : chg < 0 ? '▼' : '') + usdPx(Math.abs(chg)) + '</small>' : '') + '</b></div>';
-  h += '<div><span>市值（台幣）</span><b>' + money(p.value) + '</b></div>';
+  h += '<div><span>市值</span><b>' + usd(u.value) + '</b></div>';
   h += '</div>';
+  if (p.net != null) h += '<div class="sub" style="margin-top:6px">台幣 ' + money(p.value) + ' · 損益 <span class="' + cls(p.net) + '">' + money(p.net, true) + '</span>（含匯差）</div>';
   h += '<div class="card-actions"><button class="edit-btn" data-editpos="' + esc(g.key) + '">修改</button>' +
        '<button class="edit-btn" data-pos="' + esc(g.key) + '">明細</button></div>';
   h += '</div>';
@@ -936,11 +965,11 @@ function renderDivs(divs, total) {
       const us = d.kind === '美股';
       html += '<div class="list-item editable" data-trade="' + esc(d.id) + '"><div class="li-main">';
       html += '<div class="row"><div class="name" style="font-size:15px">' + esc(d.name || d.code) + '<span class="code">' + esc(d.code) + '</span>' +
-        '<span class="pill fut">' + (us ? '美' : '息') + '</span></div><div class="' + cls(d.net) + '" style="font-weight:700">' + money(d.net, true) + '</div></div>';
+        '<span class="pill fut">' + (us ? '美' : '息') + '</span></div><div class="' + cls(d.net) + '" style="font-weight:700">' + (us ? usd(d.gross - d.ded, true) : money(d.net, true)) + '</div></div>';
       html += '<div class="row sub"><div>' + esc(d.time.slice(5, 10).replace('-', '/')) + (d.qty ? ' · ' + qtyText(us ? '美股' : '股票', d.qty) : '') +
         (d.qty ? ' · 每股 ' + (us ? 'US$' + usdPx(d.gross / d.qty) : price(Math.round(d.gross / d.qty * 10000) / 10000)) : '') + '</div><div>' +
         (us ? usd(d.gross) + (d.ded ? ' − ' + usd(d.ded) : '') : money(d.gross) + (d.ded ? ' − ' + money(d.ded) : '')) + '</div></div>';
-      if (d.note) html += '<div class="sub">' + esc(d.note) + '</div>';
+      if (us || d.note) html += '<div class="sub">' + (us ? '台幣 ' + money(d.net, true) + '（匯率 ' + d.fx + '）' : '') + (us && d.note ? ' · ' : '') + esc(d.note || '') + '</div>';
       html += '</div><button class="edit-btn" aria-label="修改">修改</button></div>';
     });
     html += '</div>';
@@ -962,10 +991,10 @@ function renderRealized(realized, total) {
       html += '<div class="list-item" data-trade="' + esc(r.closeId) + '">';
       html += '<div class="row"><div class="name" style="font-size:15px">' + esc(r.name || r.code) + '<span class="code">' + esc(r.code) + '</span>' +
         (fut ? '<span class="pill ' + (r.dir > 0 ? 'long">多' : 'short">空') + '</span>' : r.type === '美股' ? '<span class="pill fut">美</span>' : '') + '</div>';
-      html += '<div class="' + cls(r.net) + '" style="font-weight:700">' + money(r.net, true) + '</div></div>';
+      html += '<div class="' + cls(r.net) + '" style="font-weight:700">' + (r.netUsd != null ? usd(r.netUsd, true) : money(r.net, true)) + '</div></div>';
       const fp = r.type === '美股' ? (n => 'US$' + usdPx(n)) : price;
-      html += '<div class="row sub"><div>' + qtyText(r.type, r.qty) + ' · ' + fp(r.openPrice) + ' → ' + fp(r.closePrice) + '</div><div>費稅 ' + money(r.cost) + '</div></div>';
-      html += '<div class="sub">' + esc(r.openTime.slice(5)) + ' → ' + esc(r.closeTime.slice(5)) + '</div>';
+      html += '<div class="row sub"><div>' + qtyText(r.type, r.qty) + ' · ' + fp(r.openPrice) + ' → ' + fp(r.closePrice) + '</div><div>' + (r.netUsd != null ? '' : '費稅 ' + money(r.cost)) + '</div></div>';
+      html += '<div class="sub">' + esc(r.openTime.slice(5)) + ' → ' + esc(r.closeTime.slice(5)) + (r.netUsd != null ? ' · 台幣 ' + money(r.net, true) + '（含匯差）' : '') + '</div>';
       html += '</div>';
     });
     html += '</div>';
@@ -1002,7 +1031,7 @@ function renderSettings() {
   html += '<div class="card sub" style="cursor:default;line-height:1.7">' +
     '• 同一檔股票或同一個期貨月份，依<b>先進先出</b>沖銷。<br>' +
     '• 股票手續費 = 成交金額 × 0.1425% × 折扣，最低收費依設定；賣出證交稅 0.3%（ETF 0.1%）。當沖或特殊稅率請在記錄時手動改。<br>' +
-    '• 美股：價格、手續費用美元記錄，每筆另外記成交時的匯率。台幣成本用買進時的匯率，現值用目前匯率，所以損益已含匯差；股利預扣稅不計。<br>' +
+    '• 美股：價格、手續費用美元記錄，美股分頁的損益、報酬率都以美元計算（不含匯差）。每筆另外記成交時的匯率，總價值和總損益換成台幣時，成本用買進時的匯率、現值用目前匯率，所以台幣數字含匯差。<br>' +
     '• 股利：另外記錄，不影響持倉成本。「累計已實現」和「總損益」包含股利淨額（扣掉二代健保、預扣稅等）。美股股利用入帳時的匯率換成台幣。股票股利（配股）請記成一筆價格很低的買進，或在備註註明。<br>' +
     '• 期貨損益 = 點數差 × 乘數 × 口數；期交稅 = 價格 × 乘數 × 0.002%。<br>' +
     '• 未實現損益已扣掉買進時的費稅，以及現在平倉預估要付的費稅。<br>' +
@@ -1119,21 +1148,32 @@ function openPosition(key, focusTrades) {
   const p = positionOf(g, twNow().date);
   const fut = g.type === '期貨';
   let h = '<h3>' + esc(g.name || g.code) + ' <button data-close>關閉</button></h3>';
+  if (p.usd) {
+    const u = p.usd;
+    h += '<div class="preview"><div class="row"><span>未實現損益</span><b class="' + cls((u.net || 0) * 100) + '">' + usd(u.net, true) + (u.pct != null ? '（' + pct(u.pct) + '）' : '') + '</b></div>';
+    h += '<div class="row sub"><span>毛損益 ' + usd(u.gross, true) + '</span><span>已付費用 ' + usd(u.openCost) + ' · 預估賣出費用 ' + usd(u.exit) + '</span></div>';
+    h += '<div class="row sub"><span>投入成本</span><span>' + usd(u.cost) + '</span></div>';
+    h += '<div class="row sub"><span>均價／現價</span><span>' + usdPx(u.avg) + ' → ' + usdPx(u.last) + ' · 市值 ' + usd(u.value) + '</span></div>';
+    h += '<div class="row sub"><span>換成台幣</span><span>成本 ' + money(p.cost) + '（平均匯率 ' + u.fx.toFixed(3) + '）· 損益 ' + money(p.net, true) + '（含匯差）</span></div>';
+    h += '</div>';
+  } else {
   h += '<div class="preview"><div class="row"><span>未實現損益</span><b class="' + cls(p.net) + '">' + money(p.net, true) + '</b></div>';
   h += '<div class="row sub"><span>毛損益 ' + money(p.gross, true) + '</span><span>已付費稅 ' + money(p.openCost) + ' · 預估平倉費稅 ' + money(p.exit) + '</span></div>';
   if (fut) {
     h += '<div class="row sub"><span>保證金' + (p.marginEst ? '（期交所估）' : '') + '</span><span>' + (p.margin ? money(p.margin) + (p.pct != null ? '（報酬 ' + pct(p.pct) + '）' : '') : '未填') + '</span></div>';
     h += '<div class="row sub"><span>名目價值</span><span>' + money(p.value) + '（乘數 ' + p.mult + '）</span></div>';
   }
-  else h += '<div class="row sub"><span>投入成本</span><span>' + money(p.cost) + (p.usd ? '（平均匯率 ' + p.usd.fx.toFixed(3) + '）' : '') + '</span></div>';
-  if (p.usd) h += '<div class="row sub"><span>美元</span><span>均價 ' + usdPx(p.usd.avg) + ' · 現價 ' + usdPx(p.usd.last) + ' · 市值 ' + usd(p.usd.value) + '</span></div>';
-  if (p.q && !p.usd) h += '<div class="row sub"><span>報價</span><span>' + price(p.last) + ' · ' + esc(p.q.src || '') + (p.q.session ? ' · ' + esc(p.q.session) : '') + (p.q.via ? ' · ' + esc(p.q.via) : '') + (p.q.time ? ' · ' + esc(p.q.time) : '') + '</span></div>';
+  else h += '<div class="row sub"><span>投入成本</span><span>' + money(p.cost) + '</span></div>';
+  if (p.q) h += '<div class="row sub"><span>報價</span><span>' + price(p.last) + ' · ' + esc(p.q.src || '') + (p.q.session ? ' · ' + esc(p.q.session) : '') + (p.q.via ? ' · ' + esc(p.q.via) : '') + (p.q.time ? ' · ' + esc(p.q.time) : '') + '</span></div>';
   h += '</div>';
+  }
   h += '<div class="sub" style="margin:4px 0 6px">尚未沖銷的批次（先進先出，最上面會先被沖掉）</div>';
   h += '<table class="lots"><tr><th>成交時間</th><th>數量</th><th>成交價</th><th>損益</th><th></th></tr>';
   g.lots.forEach(l => {
-    const pl = p.last != null ? (p.last - l.price) * l.qty * l.mult * l.dir - l.cpu * l.qty : null;
-    h += '<tr data-trade="' + esc(l.id) + '"><td>' + esc(l.time.slice(2)) + '</td><td>' + qtyText(g.type, l.qty) + '</td><td>' + (g.type === '美股' ? usdPx(l.usd) : price(l.price)) + '</td><td class="' + cls(pl) + '">' + money(pl, true) + '</td><td><button class="edit-btn">修改</button></td></tr>';
+    const isU = g.type === '美股';
+    const pl = isU ? (p.usd.last != null ? (p.usd.last - l.usd) * l.qty * l.dir - l.cpuUsd * l.qty : null)
+      : (p.last != null ? (p.last - l.price) * l.qty * l.mult * l.dir - l.cpu * l.qty : null);
+    h += '<tr data-trade="' + esc(l.id) + '"><td>' + esc(l.time.slice(2)) + '</td><td>' + qtyText(g.type, l.qty) + '</td><td>' + (g.type === '美股' ? usdPx(l.usd) : price(l.price)) + '</td><td class="' + cls(isU ? pl * 100 : pl) + '">' + (isU ? usd(pl, true) : money(pl, true)) + '</td><td><button class="edit-btn">修改</button></td></tr>';
   });
   h += '</table>';
   h += '<div class="btns"><button class="btn ghost" data-act="add">加碼</button><button class="btn" data-act="close">平倉</button></div>';
@@ -1695,6 +1735,45 @@ function loadMargins() {
 }
 
 /* ================= 啟動 ================= */
+/* ================= 下拉重新整理 ================= */
+// 在最上面往下拉超過一段距離再放開，就重新載入整個 App（資料、報價、新版程式都會更新）
+(function pullToRefresh() {
+  const el = $('#ptr'), label = el.querySelector('span');
+  const NEED = 80;
+  let y0 = null, dy = 0, busy = false;
+  const paint = () => {
+    const d = Math.min(dy, 140);
+    el.style.opacity = d > 10 ? Math.min(1, d / NEED) : 0;
+    el.style.transform = 'translate(-50%, ' + (d * 0.6 - 60) + 'px)';
+    el.classList.toggle('ready', dy >= NEED);
+    label.textContent = dy >= NEED ? '放開重新整理' : '下拉重新整理';
+  };
+  document.addEventListener('touchstart', e => {
+    if (busy || e.touches.length !== 1 || window.scrollY > 0 || $('#sheetHost').classList.contains('open')) { y0 = null; return; }
+    y0 = e.touches[0].clientY; dy = 0;
+  }, { passive: true });
+  document.addEventListener('touchmove', e => {
+    if (y0 === null) return;
+    if (window.scrollY > 0) { y0 = null; dy = 0; paint(); return; }
+    dy = Math.max(0, e.touches[0].clientY - y0);
+    paint();
+  }, { passive: true });
+  document.addEventListener('touchend', () => {
+    if (y0 === null) return;
+    y0 = null;
+    if (dy >= NEED) {
+      busy = true;
+      el.classList.remove('ready'); el.classList.add('go');
+      el.style.opacity = 1; el.style.transform = 'translate(-50%, 0)';
+      label.textContent = '重新整理中…';
+      setTimeout(() => location.reload(), 150);
+      return;
+    }
+    dy = 0; el.style.transition = 'transform .2s, opacity .2s'; paint();
+    setTimeout(() => { el.style.transition = ''; }, 220);
+  });
+})();
+
 function start() {
   if (!CONN) { showSetup(); return; }
   $('#main').innerHTML = '<div class="loading">讀取中…</div>';
