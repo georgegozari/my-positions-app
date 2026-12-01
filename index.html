@@ -280,6 +280,7 @@ function loadConn() {
   try { return JSON.parse(localStorage.getItem(CONN_STORE) || 'null'); } catch (e) { return null; }
 }
 let CONN = loadConn();
+if (/[?&](r|check)=/.test(location.search)) { try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {} }
 
 function api(fn) {
   const args = Array.prototype.slice.call(arguments, 1);
@@ -313,7 +314,7 @@ function showSetup(msg) {
   };
 }
 
-const APP_VERSION = 'v21（12/01 美股用美元顯示、下拉重新整理）';
+const APP_VERSION = 'v22（12/01 自動更新到新版）';
 
 /* ================= 狀態 ================= */
 const S = {
@@ -1735,6 +1736,35 @@ function loadMargins() {
 }
 
 /* ================= 啟動 ================= */
+/* ================= 新版檢查 ================= */
+// GitHub Pages 會讓瀏覽器暫存頁面 10 分鐘，主畫面 App 可能一直用舊版。
+// 重新載入時加上 ?r=時間，網址不同就不會拿到暫存；連線設定在 # 後面，會一起保留。
+function freshReload() {
+  location.replace(location.pathname + '?r=' + Date.now() + location.hash);
+}
+/** 偷偷抓一次最新的頁面比對版本，有新版就自動換上（30 秒內最多換一次，避免一直重新載入） */
+function checkNewVersion() {
+  if (!/^https?:/.test(location.protocol)) return;
+  fetch(location.pathname + '?check=' + Date.now(), { cache: 'no-store' })
+    .then(r => r.ok ? r.text() : '')
+    .then(t => {
+      const m = /APP_VERSION = '([^']*)'/.exec(t);
+      if (!m || m[1] === APP_VERSION) return;
+      let last = 0;
+      try { last = Number(sessionStorage.getItem('verReload')) || 0; } catch (e) {}
+      if (Date.now() - last < 30000) return;
+      try { sessionStorage.setItem('verReload', String(Date.now())); } catch (e) {}
+      toast('有新版本，更新中…');
+      setTimeout(freshReload, 600);
+    }).catch(() => {});
+}
+// 從背景切回來超過 1 分鐘，也檢查一次
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 60000) checkNewVersion();
+});
+
 /* ================= 下拉重新整理 ================= */
 // 在最上面往下拉超過一段距離再放開，就重新載入整個 App（資料、報價、新版程式都會更新）
 (function pullToRefresh() {
@@ -1766,7 +1796,7 @@ function loadMargins() {
       el.classList.remove('ready'); el.classList.add('go');
       el.style.opacity = 1; el.style.transform = 'translate(-50%, 0)';
       label.textContent = '重新整理中…';
-      setTimeout(() => location.reload(), 150);
+      setTimeout(freshReload, 150);
       return;
     }
     dy = 0; el.style.transition = 'transform .2s, opacity .2s'; paint();
@@ -1775,6 +1805,7 @@ function loadMargins() {
 })();
 
 function start() {
+  checkNewVersion();
   if (!CONN) { showSetup(); return; }
   $('#main').innerHTML = '<div class="loading">讀取中…</div>';
   api('getInitData').then(d => {
