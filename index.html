@@ -304,14 +304,14 @@ function showSetup(msg) {
   };
 }
 
-const APP_VERSION = 'v19（12/01 加美股）';
+const APP_VERSION = 'v20（12/01 股利紀錄）';
 
 /* ================= 狀態 ================= */
 const S = {
   trades: [], settings: {}, quotes: { stocks: {}, futures: {}, us: {} }, fx: null, quoteAt: null, quoteErr: [], quoteStale: [],
   tab: 'pos', loading: true, refreshing: false, catalog: null, margins: null, divs: {}, divAsked: ''
 };
-try { S.tab = localStorage.getItem('tab') || 'pos'; S.posView = localStorage.getItem('posView') || 'stock'; S.futMonth = localStorage.getItem('futMonth') || 'all'; } catch (e) {}
+try { S.tab = localStorage.getItem('tab') || 'pos'; S.posView = localStorage.getItem('posView') || 'stock'; S.futMonth = localStorage.getItem('futMonth') || 'all'; S.realView = localStorage.getItem('realView') || 'trade'; } catch (e) {}
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -373,7 +373,15 @@ function usFee(amount) {
 /** 現在的美元匯率 */
 function fxNow() { return S.fx && S.fx.rate ? S.fx.rate : null; }
 
+/** 股利預設扣除：台股單次 2 萬以上扣二代健保 2.11%；美股預扣稅 30% */
+function divDeduction(kind, gross) {
+  if (!(gross > 0)) return 0;
+  if (kind === '美股') return Math.round(gross * 0.3 * 100) / 100;
+  return gross >= 20000 ? Math.round(gross * 0.0211) : 0;
+}
+
 function autoCosts(t) {
+  if (t.type === '股利') return { fee: divDeduction(t.kind, t.price), tax: 0 };
   if (!(t.qty > 0 && t.price > 0)) return { fee: 0, tax: 0 };
   if (t.type === '美股') return { fee: usFee(t.price * t.qty), tax: 0 };
   if (t.type === '期貨') {
@@ -391,7 +399,15 @@ function computeBook() {
     a.time < b.time ? -1 : a.time > b.time ? 1 : (a.created < b.created ? -1 : a.created > b.created ? 1 : 0));
   const groups = {};
   const realized = [];
+  const divs = [];
   sorted.forEach(t => {
+    if (t.type === '股利') {
+      // 股利不影響持倉；淨額換成台幣（美股用入帳匯率）
+      const rate = t.kind === '美股' ? (Number(t.fx) || 0) : 1;
+      divs.push({ id: t.id, time: t.time, code: t.code, name: t.name, kind: t.kind || '台股', qty: t.qty,
+        gross: t.price, ded: t.fee, fx: t.fx, net: (t.price - t.fee) * rate, note: t.note });
+      return;
+    }
     const k = keyOf(t);
     const g = groups[k] || (groups[k] = { key: k, type: t.type, code: t.code, name: t.name, cid: t.cid, kind: t.kind, lots: [], trades: [] });
     if (t.name) g.name = t.name;
@@ -419,7 +435,7 @@ function computeBook() {
     }
     if (rem > 1e-9) g.lots.push({ id: t.id, time: t.time, dir: dir, qty: rem, price: px, usd: t.price, fx: fx, cpu: cpu, mult: t.mult || 1, marginPer: Number(t.margin) || 0 });
   });
-  return { groups: groups, realized: realized };
+  return { groups: groups, realized: realized, divs: divs };
 }
 
 function quoteOf(g) {
@@ -592,9 +608,13 @@ function render() {
 
   const T = totals(positions);
   const unreal = T.unreal, todaySum = T.today, missing = T.missing;
-  const realizedTotal = book.realized.reduce((s, r) => s + r.net, 0);
   const month = today.slice(0, 7);
-  const realizedMonth = book.realized.filter(r => r.closeTime.slice(0, 7) === month).reduce((s, r) => s + r.net, 0);
+  // 已實現 = 交易已實現損益 ＋ 領到的股利（淨額）
+  const tradeRealized = book.realized.reduce((s, r) => s + r.net, 0);
+  const divTotal = book.divs.reduce((s, d) => s + d.net, 0);
+  const realizedTotal = tradeRealized + divTotal;
+  const realizedMonth = book.realized.filter(r => r.closeTime.slice(0, 7) === month).reduce((s, r) => s + r.net, 0) +
+    book.divs.filter(d => d.time.slice(0, 7) === month).reduce((s, d) => s + d.net, 0);
   const totalValue = T.stockValue + T.usValue + T.futMargin + T.futUnreal;
 
   let html = '';
@@ -632,7 +652,7 @@ function render() {
 
   if (S.tab === 'pos') html += renderPositions(positions);
   else if (S.tab === 'trades') html += renderTrades();
-  else if (S.tab === 'realized') html += renderRealized(book.realized, realizedTotal);
+  else if (S.tab === 'realized') html += renderRealizedTab(book, tradeRealized, divTotal);
   else html += renderSettings();
 
   $('#main').innerHTML = html;
@@ -869,6 +889,15 @@ function renderTrades() {
       html += '<div class="month-head"><span>' + m.replace('-', ' 年 ') + ' 月</span></div><div class="list">';
       lastMonth = m;
     }
+    if (t.type === '股利') {
+      const us = t.kind === '美股';
+      html += '<div class="list-item editable" data-trade="' + esc(t.id) + '"><div class="li-main">';
+      html += '<div class="row"><div class="name" style="font-size:15px">' + esc(t.name || t.code) + '<span class="code">' + esc(t.code) + '</span><span class="pill fut">' + (us ? '美' : '息') + '</span></div>';
+      html += '<div class="up" style="font-weight:700;white-space:nowrap">領股利 ' + (us ? usd(t.price - t.fee) : money(t.price - t.fee)) + '</div></div>';
+      html += '<div class="row sub"><div>' + esc(t.time.slice(5, 10)) + (t.note ? ' · ' + esc(t.note) : '') + '</div><div>' + (t.fee ? '已扣 ' + (us ? usd(t.fee) : money(t.fee)) : '') + '</div></div>';
+      html += '</div><button class="edit-btn" aria-label="修改">修改</button></div>';
+      return;
+    }
     const buy = t.side === '買';
     const sideTxt = t.type === '期貨' ? (buy ? '買進' : '賣出') : (buy ? '買進' : '賣出');
     const amt = t.price * t.qty * t.mult;
@@ -882,6 +911,41 @@ function renderTrades() {
   });
   html += '</div>';
   return '<div class="sub" style="margin:14px 4px 0">點「修改」可以更改或刪除任何一筆，損益會自動重算</div>' + html;
+}
+
+function renderRealizedTab(book, tradeTotal, divTotal) {
+  const view = S.realView === 'div' ? 'div' : 'trade';
+  let html = '<div class="seg posview">' +
+    '<button data-realview="trade" class="' + (view === 'trade' ? 'on' : '') + '">交易損益<small class="' + cls(tradeTotal) + '">' + money(tradeTotal, true) + '</small></button>' +
+    '<button data-realview="div" class="' + (view === 'div' ? 'on' : '') + '">股利<small class="' + cls(divTotal) + '">' + money(divTotal, true) + '</small></button></div>';
+  return html + (view === 'div' ? renderDivs(book.divs, divTotal) : renderRealized(book.realized, tradeTotal));
+}
+
+/** 股利紀錄：依年份分組（方便報稅對帳） */
+function renderDivs(divs, total) {
+  if (!divs.length) return '<div class="empty"><b>還沒有股利紀錄</b>按「記一筆」選「股利」，或在持倉的「明細」按「記股利」</div>';
+  let html = '<div class="section-title"><h2>累計股利（淨額）</h2><span class="' + cls(total) + '" style="font-size:16px;font-weight:700">' + money(total, true) + '</span></div>';
+  const byYear = {};
+  divs.slice().sort((a, b) => a.time < b.time ? 1 : -1).forEach(d => (byYear[d.time.slice(0, 4)] = byYear[d.time.slice(0, 4)] || []).push(d));
+  Object.keys(byYear).sort().reverse().forEach(y => {
+    const list = byYear[y];
+    const net = list.reduce((s, d) => s + d.net, 0);
+    const twGross = list.filter(d => d.kind !== '美股').reduce((s, d) => s + d.gross, 0);
+    html += '<div class="month-head"><span>' + y + ' 年' + (twGross ? ' · 台股股利總額 ' + money(twGross) : '') + '</span><span class="' + cls(net) + '">' + money(net, true) + '</span></div><div class="list">';
+    list.forEach(d => {
+      const us = d.kind === '美股';
+      html += '<div class="list-item editable" data-trade="' + esc(d.id) + '"><div class="li-main">';
+      html += '<div class="row"><div class="name" style="font-size:15px">' + esc(d.name || d.code) + '<span class="code">' + esc(d.code) + '</span>' +
+        '<span class="pill fut">' + (us ? '美' : '息') + '</span></div><div class="' + cls(d.net) + '" style="font-weight:700">' + money(d.net, true) + '</div></div>';
+      html += '<div class="row sub"><div>' + esc(d.time.slice(5, 10).replace('-', '/')) + (d.qty ? ' · ' + qtyText(us ? '美股' : '股票', d.qty) : '') +
+        (d.qty ? ' · 每股 ' + (us ? 'US$' + usdPx(d.gross / d.qty) : price(Math.round(d.gross / d.qty * 10000) / 10000)) : '') + '</div><div>' +
+        (us ? usd(d.gross) + (d.ded ? ' − ' + usd(d.ded) : '') : money(d.gross) + (d.ded ? ' − ' + money(d.ded) : '')) + '</div></div>';
+      if (d.note) html += '<div class="sub">' + esc(d.note) + '</div>';
+      html += '</div><button class="edit-btn" aria-label="修改">修改</button></div>';
+    });
+    html += '</div>';
+  });
+  return html;
 }
 
 function renderRealized(realized, total) {
@@ -939,6 +1003,7 @@ function renderSettings() {
     '• 同一檔股票或同一個期貨月份，依<b>先進先出</b>沖銷。<br>' +
     '• 股票手續費 = 成交金額 × 0.1425% × 折扣，最低收費依設定；賣出證交稅 0.3%（ETF 0.1%）。當沖或特殊稅率請在記錄時手動改。<br>' +
     '• 美股：價格、手續費用美元記錄，每筆另外記成交時的匯率。台幣成本用買進時的匯率，現值用目前匯率，所以損益已含匯差；股利預扣稅不計。<br>' +
+    '• 股利：另外記錄，不影響持倉成本。「累計已實現」和「總損益」包含股利淨額（扣掉二代健保、預扣稅等）。美股股利用入帳時的匯率換成台幣。股票股利（配股）請記成一筆價格很低的買進，或在備註註明。<br>' +
     '• 期貨損益 = 點數差 × 乘數 × 口數；期交稅 = 價格 × 乘數 × 0.002%。<br>' +
     '• 未實現損益已扣掉買進時的費稅，以及現在平倉預估要付的費稅。<br>' +
     '• 總價值 = 股票市值 ＋ 期貨保證金 ＋ 期貨未實現損益。期貨保證金依先進先出，平倉後就不再計入。<br>' +
@@ -961,6 +1026,12 @@ document.addEventListener('click', e => {
   if (fm) {
     S.futMonth = fm.dataset.futmonth;
     try { localStorage.setItem('futMonth', S.futMonth); } catch (err) {}
+    render(); return;
+  }
+  const rv = e.target.closest('[data-realview]');
+  if (rv) {
+    S.realView = rv.dataset.realview;
+    try { localStorage.setItem('realView', S.realView); } catch (err) {}
     render(); return;
   }
   const pv = e.target.closest('[data-posview]');
@@ -1066,6 +1137,13 @@ function openPosition(key, focusTrades) {
   });
   h += '</table>';
   h += '<div class="btns"><button class="btn ghost" data-act="add">加碼</button><button class="btn" data-act="close">平倉</button></div>';
+  if (g.type !== '期貨') {
+    const ds = book.divs.filter(d => d.code === g.code && (d.kind === '美股') === (g.type === '美股'));
+    const dsum = ds.reduce((s, d) => s + d.net, 0);
+    h += '<button class="btn ghost" data-act="div" style="margin-top:10px">記股利</button>';
+    if (ds.length) h += '<div class="sub" style="margin-top:8px">這檔已領股利 ' + ds.length + ' 次，共 <b class="' + cls(dsum) + '">' + money(dsum, true) + '</b>' +
+      (p.cost ? '（約投入成本的 ' + (dsum / p.cost * 100).toFixed(2) + '%）' : '') + '</div>';
+  }
   h += '<div class="section-title" id="allTrades"><h2>這檔的全部交易（' + g.trades.length + '）</h2><span>點「修改」更改或刪除</span></div>';
   g.trades.slice().reverse().forEach(t => {
     const buy = t.side === '買';
@@ -1084,6 +1162,8 @@ function openPosition(key, focusTrades) {
   };
   sheet.querySelector('[data-act="add"]').onclick = () => openForm(null, Object.assign({}, base, { side: p.dir > 0 ? '買' : '賣' }));
   sheet.querySelector('[data-act="close"]').onclick = () => openForm(null, Object.assign({}, base, { side: p.dir > 0 ? '賣' : '買', qty: p.qty }));
+  const dvb = sheet.querySelector('[data-act="div"]');
+  if (dvb) dvb.onclick = () => openForm(null, { type: '股利', kind: g.type === '美股' ? '美股' : '台股', code: g.code, name: g.name, qty: p.qty, price: '' });
 }
 
 /* ================= 新增／編輯交易 ================= */
@@ -1106,6 +1186,8 @@ function openForm(trade, preset) {
     note: t.note || '',
     margin: trade && trade.margin ? trade.margin : '',
     fx: t.fx || (fxNow() || ''),
+    dkind: t.type === '股利' ? (t.kind === '美股' ? '美股' : '台股') : '台股',
+    per: trade && trade.type === '股利' && trade.qty ? Math.round(trade.price / trade.qty * 1e6) / 1e6 : '',
     unit: '張',
     product: '', contracts: null, search: ''
   };
@@ -1115,7 +1197,11 @@ function openForm(trade, preset) {
     F.feeAuto = Math.round(auto.fee) === Math.round(trade.fee);
     F.taxAuto = Math.round(auto.tax) === Math.round(trade.tax);
   }
-  if (F.type === '美股') {
+  if (F.type === '股利') {
+    F.unit = '股';
+    if (F.dkind === '美股' && !F.fx) loadFx();
+    if (!trade && F.code && !F.qty) F.qty = holdingOf(F.dkind, F.code) || '';
+  } else if (F.type === '美股') {
     F.unit = '股';
     if (!F.fx) loadFx();
   } else if (F.type === '股票') {
@@ -1130,18 +1216,27 @@ function openForm(trade, preset) {
   if (F.type === '期貨') loadContracts();
 }
 
+/** 表單是不是美元計價（美股，或美股的股利） */
+function isUSForm() { return F.type === '美股' || (F.type === '股利' && F.dkind === '美股'); }
+/** 目前持有幾股（股利表單預設帶入） */
+function holdingOf(kind, code) {
+  const g = computeBook().groups[(kind === '美股' ? 'U:' : 'S:') + String(code).toUpperCase()];
+  return g ? g.lots.reduce((s, l) => s + l.qty * l.dir, 0) : 0;
+}
+
 function formTrade() {
   const qty = Number(F.qty) || 0;
   return {
     id: F.id, type: F.type, side: F.side, code: F.code.trim().toUpperCase(), name: F.name,
-    cid: F.type === '期貨' ? F.cid : '', kind: F.type === '期貨' ? F.kind : '',
+    cid: F.type === '期貨' ? F.cid : '',
     mult: F.type === '期貨' ? Number(F.mult) || 0 : 1,
     qty: F.type === '股票' && F.unit === '張' ? qty * 1000 : qty,
     price: Number(F.price) || 0,
     time: F.time.replace('T', ' '),
     fee: Number(F.fee) || 0, tax: Number(F.tax) || 0, note: F.note,
     margin: F.type === '期貨' ? Number(F.margin) || 0 : 0,
-    fx: F.type === '美股' ? Number(F.fx) || 0 : 0
+    fx: isUSForm() ? Number(F.fx) || 0 : 0,
+    kind: F.type === '股利' ? F.dkind : (F.type === '期貨' ? F.kind : '')
   };
 }
 
@@ -1182,6 +1277,14 @@ function updateMarginHint() {
 function updatePreview() {
   const el = $('#preview'); if (!el) return;
   const t = formTrade();
+  if (t.type === '股利') {
+    if (!(t.price > 0)) { el.innerHTML = '<span class="sub">輸入股利金額後會顯示實際入帳</span>'; return; }
+    const us = t.kind === '美股', net = t.price - t.fee;
+    let d = '<div class="row"><span>實際入帳</span><b>' + (us ? usd(net) : money(net)) + '</b></div>';
+    if (us && t.fx > 0) d += '<div class="row sub"><span>約合台幣（匯率 ' + t.fx + '）</span><span>' + money(net * t.fx) + '</span></div>';
+    if (t.qty > 0) d += '<div class="row sub"><span>每股</span><span>' + (us ? 'US$' + usdPx(t.price / t.qty) : (t.price / t.qty).toFixed(4)) + '</span></div>';
+    el.innerHTML = d; return;
+  }
   if (!(t.qty > 0 && t.price > 0)) { el.innerHTML = '<span class="sub">輸入數量和價格後會顯示金額</span>'; return; }
   const amt = t.price * t.qty * t.mult;
   const costs = t.fee + t.tax;
@@ -1203,12 +1306,44 @@ function updatePreview() {
   el.innerHTML = h;
 }
 
+function typeSeg() {
+  return '<div class="seg" data-seg="type">' + [['股票', '台股'], ['美股', '美股'], ['期貨', '期貨'], ['股利', '股利']].map(x =>
+    '<button data-v="' + x[0] + '" class="' + (F.type === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>';
+}
+
+/** 股利表單：股數 × 每股股利 → 總額（可直接改總額），扣除金額自動估 */
+function renderDivForm() {
+  const us = F.dkind === '美股';
+  let h = '<h3>' + (F.id ? '編輯股利' : '記股利') + ' <button data-close>取消</button></h3>';
+  h += typeSeg();
+  h += '<div class="seg" data-seg="dkind"><button data-v="台股" class="' + (!us ? 'on' : '') + '">台股股利</button><button data-v="美股" class="' + (us ? 'on' : '') + '">美股股利</button></div>';
+  h += '<div class="field"><label>' + (us ? '美股代碼' : '股票代碼') + '</label><input id="f_code" inputmode="text" autocapitalize="characters" autocomplete="off" placeholder="' + (us ? '例如 AAPL、VOO' : '例如 2330、0056') + '" value="' + esc(F.code) + '">' +
+    '<div class="hint" id="codeHint">' + (F.name ? esc(F.name) : '') + '</div></div>';
+  h += '<div class="two">';
+  h += '<div class="field"><label>當時股數</label><input id="f_qty" inputmode="decimal" placeholder="選填" value="' + esc(F.qty) + '"><div class="hint">輸入代碼會帶入目前持股</div></div>';
+  h += '<div class="field"><label>每股股利' + (us ? '（美元）' : '（元）') + '</label><input id="f_per" inputmode="decimal" placeholder="選填" value="' + esc(F.per) + '"><div class="hint">會自動算出總額</div></div>';
+  h += '</div>';
+  h += '<div class="two">';
+  h += '<div class="field"><label>股利總額' + (us ? '（美元）' : '（元）') + '</label><input id="f_price" inputmode="decimal" value="' + esc(F.price) + '"><div class="hint">還沒扣稅費的金額</div></div>';
+  h += '<div class="field"><label>' + (us ? '預扣稅＋手續費（美元）' : '二代健保＋匯費（元）') + '</label><input id="f_fee" inputmode="decimal" value="' + esc(F.fee) + '"><div class="hint" id="feeHint"></div></div>';
+  h += '</div>';
+  if (us) h += '<div class="field"><label>入帳時的美元匯率</label><input id="f_fx" inputmode="decimal" value="' + esc(F.fx) + '"><div class="hint" id="fxHint">' + (fxNow() ? '目前匯率 ' + fxNow().toFixed(3) : '讀取目前匯率中…') + '</div></div>';
+  h += '<div class="field"><label>入帳日</label><input id="f_time" type="datetime-local" value="' + esc(F.time) + '"></div>';
+  h += '<div class="field"><label>備註（選填）</label><input id="f_note" value="' + esc(F.note) + '" placeholder="例如：Q3 配息、股票股利另記"></div>';
+  h += '<div class="preview" id="preview"></div>';
+  h += '<button class="btn" id="f_save">' + (F.id ? '儲存變更' : '儲存') + '</button>';
+  if (F.id) h += '<button class="btn danger" id="f_del">刪除這筆</button>';
+  openSheet(h);
+  bindForm();
+  recalcCosts();
+}
+
 function renderForm() {
+  if (F.type === '股利') { renderDivForm(); return; }
   const fut = F.type === '期貨';
   const us = F.type === '美股';
   let h = '<h3>' + (F.id ? '編輯交易' : '記一筆交易') + ' <button data-close>取消</button></h3>';
-  h += '<div class="seg" data-seg="type">' + [['股票', '台股'], ['美股', '美股'], ['期貨', '期貨']].map(x =>
-    '<button data-v="' + x[0] + '" class="' + (F.type === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>';
+  h += typeSeg();
   h += '<div class="seg side" data-seg="side"><button data-v="買" class="buy ' + (F.side === '買' ? 'on' : '') + '">' + (fut ? '買進（做多／平空）' : '買進') + '</button>' +
        '<button data-v="賣" class="sell ' + (F.side === '賣' ? 'on' : '') + '">' + (fut ? '賣出（做空／平多）' : '賣出') + '</button></div>';
 
@@ -1282,6 +1417,12 @@ function bindForm() {
       if (F.type === '期貨') { F.product = 'TXF'; F.cid = 'TXF'; F.kind = '1'; F.mult = 200; renderForm(); loadContracts(); return; }
       F.cid = ''; F.kind = ''; F.mult = '';
       if (F.type === '美股') { F.unit = '股'; F.qty = ''; if (!F.fx) F.fx = fxNow() || ''; if (!F.fx) loadFx(); }
+      if (F.type === '股利') { F.unit = '股'; F.qty = ''; F.per = ''; F.side = '買'; }
+      renderForm(); return;
+    }
+    if (seg === 'dkind' && F.dkind !== b.dataset.v) {
+      F.dkind = b.dataset.v; F.code = ''; F.name = ''; F.qty = ''; F.per = ''; F.price = ''; F.feeAuto = true;
+      if (F.dkind === '美股') { if (!F.fx) F.fx = fxNow() || ''; if (!F.fx) loadFx(); }
       renderForm(); return;
     }
     if (seg === 'side') { F.side = b.dataset.v; renderForm(); return; }
@@ -1298,10 +1439,21 @@ function bindForm() {
     F.cid = v; F.kind = '1'; F.mult = info;
     renderForm(); loadContracts();
   });
-  const inputs = ['qty', 'price', 'mult', 'time', 'note', 'margin', 'fx'];
-  inputs.forEach(k => { const el = $('#f_' + k); if (el) el.oninput = () => { if (k === 'margin') F.marginTouched = true; readInputs(); recalcCosts(); }; });
+  const inputs = ['qty', 'price', 'mult', 'time', 'note', 'margin', 'fx', 'per'];
+  inputs.forEach(k => { const el = $('#f_' + k); if (el) el.oninput = () => {
+    if (k === 'margin') F.marginTouched = true;
+    readInputs();
+    // 股利：股數或每股改了就重算總額
+    if (F.type === '股利' && (k === 'qty' || k === 'per') && Number(F.per) > 0 && Number(F.qty) > 0) {
+      const tot = Number(F.per) * Number(F.qty);
+      F.price = F.dkind === '美股' ? Math.round(tot * 100) / 100 : Math.round(tot);
+      const pe = $('#f_price'); if (pe) pe.value = F.price;
+    }
+    recalcCosts();
+  }; });
   $('#f_fee').oninput = () => { F.feeAuto = false; F.fee = $('#f_fee').value; recalcCosts(); };
-  $('#f_tax').oninput = () => { F.taxAuto = false; F.tax = $('#f_tax').value; recalcCosts(); };
+  const taxEl = $('#f_tax');
+  if (taxEl) taxEl.oninput = () => { F.taxAuto = false; F.tax = taxEl.value; recalcCosts(); };
   sh.onclick = e => {
     const um = e.target.closest('[data-usemargin]');
     if (um) { F.margin = Number(um.dataset.usemargin); F.marginTouched = true; $('#f_margin').value = F.margin; recalcCosts(); return; }
@@ -1317,7 +1469,7 @@ function bindForm() {
       F.code = code.value.trim().toUpperCase(); F.name = '';
       $('#codeHint').textContent = '';
       clearTimeout(timer);
-      if (F.code.length >= (F.type === '美股' ? 1 : 4)) timer = setTimeout(lookupCode, F.type === '美股' ? 650 : 450);
+      if (F.code.length >= (isUSForm() ? 1 : 4)) timer = setTimeout(lookupCode, isUSForm() ? 650 : 450);
       recalcCosts();
     };
     if (F.code && !F.name) lookupCode();
@@ -1343,11 +1495,18 @@ function bindForm() {
 }
 
 function readInputs() {
-  ['qty', 'price', 'mult', 'time', 'note', 'margin', 'fx'].forEach(k => { const el = $('#f_' + k); if (el) F[k] = el.value; });
+  ['qty', 'price', 'mult', 'time', 'note', 'margin', 'fx', 'per'].forEach(k => { const el = $('#f_' + k); if (el) F[k] = el.value; });
+}
+
+/** 股利表單：查到名稱後帶入目前持股 */
+function divAfterLookup() {
+  if (F.type !== '股利' || F.id) return;
+  const n = holdingOf(F.dkind, F.code);
+  if (n > 0 && !Number(F.qty)) { F.qty = n; const q = $('#f_qty'); if (q) q.value = n; recalcCosts(); }
 }
 
 function lookupCode() {
-  if (F.type === '美股') { lookupUsCode(); return; }
+  if (isUSForm()) { lookupUsCode(); return; }
   const want = F.code;
   const hint = $('#codeHint');
   if (hint) hint.textContent = '查詢中…';
@@ -1358,6 +1517,7 @@ function lookupCode() {
     F.name = r.name;
     S.quotes.stocks[r.code] = r;
     if (h) h.textContent = r.name + '（' + (r.ex === 'otc' ? '上櫃' : '上市') + '）現價 ' + price(r.price) + (r.via ? ' · ' + r.via : '');
+    if (F.type === '股利') { divAfterLookup(); return; }
     if (!F.price && !F.id) { F.price = r.price; const p = $('#f_price'); if (p) p.value = r.price; recalcCosts(); }
   }).catch(err => {
     if (F.code !== want) return;
@@ -1371,12 +1531,13 @@ function lookupUsCode() {
   const hint = $('#codeHint');
   if (hint) hint.textContent = '查詢中…';
   api('lookupUs', want).then(r => {
-    if (F.code !== want || F.type !== '美股') return;
+    if (F.code !== want || !isUSForm()) return;
     const h = $('#codeHint');
     if (!r) { F.name = ''; if (h) h.textContent = '查不到這個代碼'; return; }
     F.name = r.name;
     S.quotes.us[r.code] = r;
     if (h) h.textContent = r.name + (r.exchange ? '（' + r.exchange + '）' : '') + ' 現價 US$' + usdPx(r.price);
+    if (F.type === '股利') { divAfterLookup(); return; }
     if (!F.price && !F.id) { F.price = r.price; const p = $('#f_price'); if (p) p.value = r.price; recalcCosts(); }
   }).catch(err => {
     if (F.code !== want) return;
@@ -1390,7 +1551,7 @@ function loadFx() {
   api('fxRate').then(fx => {
     if (!fx || !fx.rate) return;
     S.fx = fx;
-    if (F && F.type === '美股' && !F.fx) { F.fx = fx.rate; const el = $('#f_fx'); if (el) el.value = fx.rate; recalcCosts(); }
+    if (F && isUSForm() && !F.fx) { F.fx = fx.rate; const el = $('#f_fx'); if (el) el.value = fx.rate; recalcCosts(); }
     const h = $('#fxHint'); if (h) h.textContent = '目前匯率 ' + fx.rate.toFixed(3) + '。用來算台幣成本，可改成券商實際換匯的匯率';
   }).catch(() => { const h = $('#fxHint'); if (h) h.textContent = '抓不到目前匯率，請手動輸入'; });
 }
@@ -1499,12 +1660,22 @@ function submitForm() {
   readInputs();
   const t = formTrade();
   if (t.type !== '期貨' && !t.name) t.name = t.code;
-  if (t.type === '美股' && !(t.fx > 5 && t.fx < 100)) { toast('請輸入成交時的美元匯率'); return; }
+  if ((t.type === '美股' || (t.type === '股利' && t.kind === '美股')) && !(t.fx > 5 && t.fx < 100)) { toast('請輸入美元匯率'); return; }
+  if (t.type === '股利') {
+    if (!t.code) { toast('請輸入代碼'); return; }
+    if (!(t.price > 0)) { toast('請輸入股利總額'); return; }
+    if (t.fee > t.price) { toast('扣除金額不能大於股利總額'); return; }
+    return saveTradeNow(t);
+  }
   if (t.type === '期貨' && !t.code) { toast('請選擇契約月份'); return; }
   if (!t.code) { toast('請輸入代碼'); return; }
   if (!(t.qty > 0)) { toast('請輸入數量'); return; }
   if (!(t.price > 0)) { toast('請輸入成交價'); return; }
   if (!t.time || t.time.length < 16) { toast('請輸入成交時間'); return; }
+  saveTradeNow(t);
+}
+
+function saveTradeNow(t) {
   const btn = $('#f_save'); btn.disabled = true; btn.textContent = '儲存中…';
   api('saveTrade', t).then(tr => {
     S.trades = tr;
