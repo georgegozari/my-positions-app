@@ -314,7 +314,7 @@ function showSetup(msg) {
   };
 }
 
-const APP_VERSION = 'v23（12/11 個股期配息入帳日）';
+const APP_VERSION = 'v24（12/11 自動記錄配息）';
 
 /* ================= 狀態 ================= */
 const S = {
@@ -385,7 +385,7 @@ function fxNow() { return S.fx && S.fx.rate ? S.fx.rate : null; }
 
 /** 股利預設扣除：台股單次 2 萬以上扣二代健保 2.11%；美股預扣稅 30% */
 function divDeduction(kind, gross) {
-  if (!(gross > 0)) return 0;
+  if (!(gross > 0) || kind === '期貨') return 0;
   if (kind === '美股') return Math.round(gross * 0.3 * 100) / 100;
   return gross >= 20000 ? Math.round(gross * 0.0211) : 0;
 }
@@ -680,6 +680,7 @@ function render() {
 
   $('#main').innerHTML = html;
   if (S.tab === 'settings' && qaOn === null) qaLoad(); else if (S.tab === 'settings') qaPaint({ on: qaOn });
+  if (S.tab === 'settings') { if (adState === null) adLoad(); else adPaint(adState); }
 }
 
 /** 各種合計：股票市值／成本、期貨名目價值／損益 */
@@ -972,10 +973,10 @@ function renderTrades() {
       lastMonth = m;
     }
     if (t.type === '股利') {
-      const us = t.kind === '美股';
+      const us = t.kind === '美股', fk = t.kind === '期貨';
       html += '<div class="list-item editable" data-trade="' + esc(t.id) + '"><div class="li-main">';
-      html += '<div class="row"><div class="name" style="font-size:15px">' + esc(t.name || t.code) + '<span class="code">' + esc(t.code) + '</span><span class="pill fut">' + (us ? '美' : '息') + '</span></div>';
-      html += '<div class="up" style="font-weight:700;white-space:nowrap">領股利 ' + (us ? usd(t.price - t.fee) : money(t.price - t.fee)) + '</div></div>';
+      html += '<div class="row"><div class="name" style="font-size:15px">' + esc(t.name || t.code) + '<span class="code">' + esc(t.code) + '</span><span class="pill fut">' + (us ? '美' : fk ? '期' : '息') + '</span></div>';
+      html += '<div class="' + (fk ? cls(t.price) : 'up') + '" style="font-weight:700;white-space:nowrap">' + (fk ? '除息調整 ' + money(t.price, true) : '領股利 ' + (us ? usd(t.price - t.fee) : money(t.price - t.fee))) + '</div></div>';
       html += '<div class="row sub"><div>' + esc(t.time.slice(5, 10)) + (t.note ? ' · ' + esc(t.note) : '') + '</div><div>' + (t.fee ? '已扣 ' + (us ? usd(t.fee) : money(t.fee)) : '') + '</div></div>';
       html += '</div><button class="edit-btn" aria-label="修改">修改</button></div>';
       return;
@@ -1012,10 +1013,19 @@ function renderDivs(divs, total) {
   Object.keys(byYear).sort().reverse().forEach(y => {
     const list = byYear[y];
     const net = list.reduce((s, d) => s + d.net, 0);
-    const twGross = list.filter(d => d.kind !== '美股').reduce((s, d) => s + d.gross, 0);
+    const twGross = list.filter(d => d.kind === '台股').reduce((s, d) => s + d.gross, 0);
     html += '<div class="month-head"><span>' + y + ' 年' + (twGross ? ' · 台股股利總額 ' + money(twGross) : '') + '</span><span class="' + cls(net) + '">' + money(net, true) + '</span></div><div class="list">';
     list.forEach(d => {
       const us = d.kind === '美股';
+      if (d.kind === '期貨') {
+        html += '<div class="list-item editable" data-trade="' + esc(d.id) + '"><div class="li-main">';
+        html += '<div class="row"><div class="name" style="font-size:15px">' + esc(d.name || d.code) + '<span class="code">' + esc(d.code) + '</span><span class="pill fut">期</span></div>' +
+          '<div class="' + cls(d.net) + '" style="font-weight:700">' + money(d.net, true) + '</div></div>';
+        html += '<div class="row sub"><div>' + esc(d.time.slice(5, 10).replace('-', '/')) + ' · 除息調整權益數' + (d.qty ? ' · ' + d.qty + ' 口' : '') + '</div></div>';
+        if (d.note) html += '<div class="sub">' + esc(d.note) + '</div>';
+        html += '</div><button class="edit-btn" aria-label="修改">修改</button></div>';
+        return;
+      }
       html += '<div class="list-item editable" data-trade="' + esc(d.id) + '"><div class="li-main">';
       html += '<div class="row"><div class="name" style="font-size:15px">' + esc(d.name || d.code) + '<span class="code">' + esc(d.code) + '</span>' +
         '<span class="pill fut">' + (us ? '美' : '息') + '</span></div><div class="' + cls(d.net) + '" style="font-weight:700">' + (us ? usd(d.gross - d.ded, true) : money(d.net, true)) + '</div></div>';
@@ -1080,6 +1090,8 @@ function renderSettings() {
   html += '<div class="card" style="cursor:default"><div class="sub" id="testOut" style="margin-bottom:10px">確認是否抓得到證交所、期交所的報價</div><button class="btn ghost" id="testConn">測試連線</button></div>';
   html += '<div class="section-title"><h2>給日記帳本讀取</h2></div>';
   html += '<div class="card" style="cursor:default"><div class="sub" id="qaOut" style="margin-bottom:10px">開啟後每 15 分鐘把持有部位的最新報價寫進試算表的「報價」分頁（休市時暫停），日記帳本就能用一樣的價格計算市值和損益。你打開這個 app 時也會順便更新。</div><button class="btn ghost" id="qaToggle">查詢狀態中…</button></div>';
+  html += '<div class="section-title"><h2>自動記錄配息</h2></div>';
+  html += '<div class="card" style="cursor:default"><div class="sub" id="adOut" style="margin-bottom:10px">查詢狀態中…</div><button class="btn ghost" id="adToggle">查詢狀態中…</button></div>';
   html += '<div class="section-title"><h2>計算方式</h2></div>';
   html += '<div class="card sub" style="cursor:default;line-height:1.7">' +
     '• 同一檔股票或同一個期貨月份，依<b>先進先出</b>沖銷。<br>' +
@@ -1092,7 +1104,8 @@ function renderSettings() {
     '• 期貨保證金：記錄時自動帶入期交所公告的原始保證金（個股期 = 公告比例 × 成交價 × 契約規模），可改成券商實收金額。沒填的部位以期交所公告值即時估算。期交所調整時，已記錄的不會自動改。<br>' +
     '• 期貨到期結算時，請用最後結算價記一筆平倉。<br>' +
     '• 除權息日期來自證交所、櫃買中心的除權息預告表，只顯示還沒到的。要在除權息日前一個交易日（含）以前買進才領得到。預估金額 = 每股股利 × 目前股數，實際以公司公告和券商入帳為準；ETF 公告實際金額前會顯示「待公告」。<br>' +
-    '• 個股期配息：期貨不會發現金股利，期交所會在除息日開盤前直接調整權益數（前一個交易日收盤還留倉才算）：多單加、空單扣，每口 = 每股現金股利 × 契約股數（一般 2,000 股，小型 100 股）。持倉和期貨總覽會顯示入帳日和金額；契約在除息日前就到期的不會調整。</div>';
+    '• 個股期配息：期貨不會發現金股利，期交所會在除息日開盤前直接調整權益數（前一個交易日收盤還留倉才算）：多單加、空單扣，每口 = 每股現金股利 × 契約股數（一般 2,000 股，小型 100 股）。持倉和期貨總覽會顯示入帳日和金額；契約在除息日前就到期的不會調整。<br>' +
+    '• 自動記錄配息（設定頁可關閉）：每天早上檢查，除息日當天把配息記成「股利」，算進累計已實現和總損益。股票 = 除息前一天的持股 × 每股現金股利，單次 2 萬以上先扣二代健保 2.11%，記在除息日（錢實際在公司發放日入帳，可以改日期或金額）；個股期記期交所調整的權益數，空單是負數，不算進台股股利總額。每次除息只記一次，刪掉不會再補回來。</div>';
   html += '<div class="sub" style="text-align:center;margin:18px 0">程式版本 ' + APP_VERSION + '</div>';
   return html;
 }
@@ -1145,6 +1158,7 @@ document.addEventListener('click', e => {
     CONN = null; history.replaceState(null, '', location.pathname); S.loading = true; showSetup('已清除，請重新設定連線'); return;
   }
   if (e.target.closest('#qaToggle')) { qaToggle(); return; }
+  if (e.target.closest('#adToggle')) { adToggle(); return; }
 });
 $('#refreshBtn').addEventListener('click', () => refreshQuotes(true));
 $('#fab').addEventListener('click', () => openForm(null));
@@ -1169,6 +1183,32 @@ function qaToggle() {
   const b = $('#qaToggle'); b.disabled = true; b.textContent = '設定中…';
   api('setQuoteAutoRefresh', !qaOn).then(r => { qaPaint(r); toast(r.on ? '已開啟自動更新報價' : '已關閉自動更新'); })
     .catch(err => { toast('設定失敗：' + (err.message || err)); b.disabled = false; b.textContent = qaOn ? '關閉自動更新' : '開啟自動更新報價'; });
+}
+/* 自動記錄配息：除息日當天後端把股票股利、個股期權益數調整記成「股利」 */
+let adState = null;
+function adPaint(r) {
+  adState = r;
+  const b = $('#adToggle'), o = $('#adOut');
+  if (b) { b.disabled = false; b.textContent = r.on ? '關閉自動記錄' : '開啟自動記錄配息'; }
+  if (o) o.textContent = (r.on ? '已開啟：每天早上 8 點檢查，除息日當天把配息記進「已實現」的股利。'
+    : '目前關閉：配息要自己按「記一筆」→「股利」記錄。') + '股票依除息前一天的持股計算，記在除息日（實際入帳是公司的發放日）；個股期記期交所調整的權益數，空單是負數。' +
+    (r.last ? '上次檢查：' + r.last + '。' : '');
+}
+function adLoad() { if (!$('#adToggle')) return; api('autoDividendsState').then(adPaint).catch(err => { const o = $('#adOut'); if (o) o.textContent = '查不到狀態：' + (err.message || err); }); }
+function adToggle() {
+  const b = $('#adToggle'), on = !(adState && adState.on);
+  b.disabled = true; b.textContent = '設定中…';
+  api('setAutoDividends', on).then(r => {
+    if (r.trades) S.trades = r.trades;
+    toast(on ? '已開啟自動記錄配息' + (r.added ? '，新增 ' + r.added + ' 筆' : '') : '已關閉自動記錄配息');
+    adState = r; render();
+  }).catch(err => { toast('設定失敗：' + (err.message || err)); b.disabled = false; b.textContent = adState && adState.on ? '關閉自動記錄' : '開啟自動記錄配息'; });
+}
+/** 打開 app 時順便檢查今天有沒有要自動記的配息 */
+function runAutoDividends() {
+  api('autoDividends').then(r => {
+    if (r && r.trades) { S.trades = r.trades; render(); toast('已自動記錄 ' + r.added + ' 筆配息'); }
+  }).catch(() => {});
 }
 function testConn() {
   const out = $('#testOut'); out.textContent = '測試中…';
@@ -1280,7 +1320,7 @@ function openForm(trade, preset) {
     note: t.note || '',
     margin: trade && trade.margin ? trade.margin : '',
     fx: t.fx || (fxNow() || ''),
-    dkind: t.type === '股利' ? (t.kind === '美股' ? '美股' : '台股') : '台股',
+    dkind: t.type === '股利' ? (['美股', '期貨'].indexOf(t.kind) >= 0 ? t.kind : '台股') : '台股',
     per: trade && trade.type === '股利' && trade.qty ? Math.round(trade.price / trade.qty * 1e6) / 1e6 : '',
     unit: '張',
     product: '', contracts: null, search: ''
@@ -1371,6 +1411,10 @@ function updateMarginHint() {
 function updatePreview() {
   const el = $('#preview'); if (!el) return;
   const t = formTrade();
+  if (t.type === '股利' && t.kind === '期貨') {
+    el.innerHTML = '<div class="row"><span>權益數' + (t.price < 0 ? '扣' : '加') + '</span><b class="' + cls(t.price) + '">' + money(t.price, true) + '</b></div>';
+    return;
+  }
   if (t.type === '股利') {
     if (!(t.price > 0)) { el.innerHTML = '<span class="sub">輸入股利金額後會顯示實際入帳</span>'; return; }
     const us = t.kind === '美股', net = t.price - t.fee;
@@ -1405,8 +1449,22 @@ function typeSeg() {
     '<button data-v="' + x[0] + '" class="' + (F.type === x[0] ? 'on' : '') + '">' + x[1] + '</button>').join('') + '</div>';
 }
 
+/** 個股期除息調整（自動記錄的）：只能改金額、日期、備註 */
+function renderFutDivForm() {
+  let h = '<h3>個股期除息調整 <button data-close>取消</button></h3>';
+  h += '<div class="sub" style="margin-bottom:12px">' + esc(F.name || F.code) + ' · ' + esc(F.qty) + ' 口。期交所調整的權益數，多單是正數、空單是負數。</div>';
+  h += '<div class="field"><label>權益數調整（元）</label><input id="f_price" inputmode="decimal" value="' + esc(F.price) + '"><input id="f_fee" type="hidden" value="0"></div>';
+  h += '<div class="field"><label>入帳日</label><input id="f_time" type="datetime-local" value="' + esc(F.time) + '"></div>';
+  h += '<div class="field"><label>備註（選填）</label><input id="f_note" value="' + esc(F.note) + '"></div>';
+  h += '<div class="preview" id="preview"></div>';
+  h += '<button class="btn" id="f_save">儲存變更</button>';
+  if (F.id) h += '<button class="btn danger" id="f_del">刪除這筆</button>';
+  openSheet(h);  bindForm();
+  recalcCosts();
+}
 /** 股利表單：股數 × 每股股利 → 總額（可直接改總額），扣除金額自動估 */
 function renderDivForm() {
+  if (F.dkind === '期貨') { renderFutDivForm(); return; }
   const us = F.dkind === '美股';
   let h = '<h3>' + (F.id ? '編輯股利' : '記股利') + ' <button data-close>取消</button></h3>';
   h += typeSeg();
@@ -1757,6 +1815,7 @@ function submitForm() {
   if ((t.type === '美股' || (t.type === '股利' && t.kind === '美股')) && !(t.fx > 5 && t.fx < 100)) { toast('請輸入美元匯率'); return; }
   if (t.type === '股利') {
     if (!t.code) { toast('請輸入代碼'); return; }
+    if (t.kind === '期貨') { if (!t.price) { toast('請輸入金額'); return; } t.fee = 0; return saveTradeNow(t); }
     if (!(t.price > 0)) { toast('請輸入股利總額'); return; }
     if (t.fee > t.price) { toast('扣除金額不能大於股利總額'); return; }
     return saveTradeNow(t);
@@ -1867,6 +1926,7 @@ function start() {
     refreshQuotes(false).then(scheduleRefresh);
     loadMargins();
     loadDividends();
+    runAutoDividends();
   }).catch(err => {
     if (err.badKey || !CONN) { showSetup(err.message); return; }
     $('#main').innerHTML = '<div class="empty"><b>讀取失敗</b>' + esc(err.message || err) +
