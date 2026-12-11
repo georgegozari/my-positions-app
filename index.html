@@ -314,7 +314,7 @@ function showSetup(msg) {
   };
 }
 
-const APP_VERSION = 'v22（12/01 自動更新到新版）';
+const APP_VERSION = 'v23（12/11 個股期配息入帳日）';
 
 /* ================= 狀態 ================= */
 const S = {
@@ -783,6 +783,13 @@ function renderPositions(positions) {
     html += '<div class="wide">名目價值 ' + money(fNotional) +
       (noMargin && fRate != null ? ' · 報酬率不含 ' + noMargin + ' 筆沒有保證金資料的部位' : '') +
       (list.some(p => p.marginEst) ? '<br>標「期交所估」的是依期交所公告原始保證金估算，填了實際金額就以你填的為準' : '') + '</div>';
+    const fdivs = list.map(p => ({ p: p, x: futDiv(p) })).filter(o => o.x).sort((a, b) => (a.x.d.date < b.x.d.date ? -1 : 1));
+    if (fdivs.length) {
+      const sum = fdivs.reduce((s, o) => s + (o.x.total || 0), 0);
+      html += '<div class="wide">即將除息入帳：' + fdivs.map(o => esc(o.p.g.name || o.p.g.code) + ' ' + o.x.d.date.slice(5).replace('-', '/') +
+        (o.x.d.cash > 0 ? ' <b class="' + cls(o.x.total) + '">' + money(o.x.total, true) + '</b>' : ' 待公告')).join('、') +
+        (fdivs.length > 1 && sum ? ' · 合計 <b class="' + cls(sum) + '">' + money(sum, true) + '</b>' : '') + '</div>';
+    }
   } else if (view === 'us') {
     const uc = n => cls(n * 100);   // 美元金額小，紅綠判斷用分
     html += '<div><span>市值</span><b>' + usd(T.usValueUsd) + '</b></div>';
@@ -850,9 +857,52 @@ function divText(d, shares) {
   if (d.stock > 0) t += ' · 配股 ' + Math.floor(d.stock * shares) + ' 股';
   return t;
 }
-/** 持有的股票才查，代號變了才重查（後端快取 6 小時） */
+/** 個股期的標的股票代號與契約股數（從期交所個股期清單對照；台指期類沒有） */
+function futSpec(g) {
+  if (g.type !== '期貨' || !g.cid || !S.catalog) return null;
+  const c = S.catalog.find(x => x.cid === g.cid);
+  return c && c.spot && c.mult ? c : null;
+}
+/** 期貨最後交易日：契約月份第三個星期三 */
+function futLastDay(sym) {
+  const m = monthLabel(sym || '');
+  if (!/^\d{4}\/\d{2}$/.test(m)) return '';
+  const y = Number(m.slice(0, 4)), mo = Number(m.slice(5));
+  const first = new Date(Date.UTC(y, mo - 1, 1)).getUTCDay();
+  const day = 1 + (3 - first + 7) % 7 + 14;
+  return y + '-' + String(mo).padStart(2, '0') + '-' + String(day).padStart(2, '0');
+}
+/**
+ * 個股期的配息：期交所在除息日開盤前調整權益數（前一交易日收盤還留倉才算），
+ * 每口 = 每股現金股利 × 契約股數，多單加、空單扣。契約在除息日前到期就不會調整。
+ */
+function futDiv(p) {
+  const c = futSpec(p.g);
+  if (!c) return null;
+  const today = twNow().date, last = futLastDay(p.g.code);
+  const d = (S.divs[c.spot] || []).find(x => x.date >= today && (!last || x.date <= last) && x.type.indexOf('息') >= 0);
+  if (!d) return null;
+  const per = (d.cash || 0) * c.mult;
+  return { d: d, shares: c.mult, per: per, total: Math.round(per * p.qty * p.dir) };
+}
+function futDivText(x, p) {
+  const n = daysUntil(x.d.date);
+  let t = '除息 ' + x.d.date.slice(5).replace('-', '/') + '（' + (n === 0 ? '今天' : n === 1 ? '明天' : n + ' 天後') + '）開盤前入帳';
+  if (x.d.cash > 0) t += ' · 每股 ' + x.d.cash + ' 元 × ' + x.shares.toLocaleString() + ' 股 × ' + p.qty + ' 口，權益數' +
+    (p.dir > 0 ? '加 ' : '扣 ') + money(Math.abs(x.total));
+  else t += ' · 金額待公告';
+  return t;
+}
+/** 持有的股票、個股期的標的才查，代號變了才重查（後端快取 6 小時） */
 function loadDividends(force) {
-  const codes = [...new Set(S.trades.filter(t => t.type === '股票').map(t => t.code))].sort();
+  const futCids = [...new Set(S.trades.filter(t => t.type === '期貨' && t.cid && !/^(TXF|MXF|TMF)$/.test(t.cid)).map(t => t.cid))];
+  if (futCids.length && !S.catalog && !S.catalogAsked) {
+    // 先拿個股期清單，才知道標的股票代號
+    S.catalogAsked = true;
+    api('futuresCatalog').then(c => { S.catalog = c; loadDividends(); }).catch(() => { S.catalogAsked = false; });
+  }
+  const spots = futCids.map(cid => { const c = futSpec({ type: '期貨', cid: cid }); return c ? c.spot : ''; }).filter(Boolean);
+  const codes = [...new Set(S.trades.filter(t => t.type === '股票').map(t => t.code).concat(spots))].sort();
   const key = codes.join(',');
   if (!codes.length || (!force && key === S.divAsked)) return;
   S.divAsked = key;
@@ -874,6 +924,8 @@ function positionCard(p, share) {
   if (fut) h += '<div class="row sub"><div>保證金 ' + (p.margin ? money(p.margin) + (p.marginEst ? '（期交所估）' : '') : '未填') + '</div></div>';
   const dv = !fut && p.dir > 0 ? nextDiv(g.code) : null;
   if (dv) h += '<div class="exdiv' + (daysUntil(dv.date) <= 7 ? ' soon' : '') + '">' + esc(divText(dv, p.qty)) + '</div>';
+  const fd = fut ? futDiv(p) : null;
+  if (fd) h += '<div class="exdiv' + (daysUntil(fd.d.date) <= 7 ? ' soon' : '') + '">' + esc(futDivText(fd, p)) + '</div>';
   h += '<div class="kv">';
   h += '<div><span>成本均價</span><b>' + price(p.avg) + '</b></div>';
   h += '<div><span>現價' + (p.q && p.q.src && p.q.src !== '成交' ? '（' + esc(p.q.src) + '）' : '') + '</span><b class="' + cls(chg * 1000) + '">' + price(p.last) +
@@ -1039,7 +1091,8 @@ function renderSettings() {
     '• 總價值 = 股票市值 ＋ 期貨保證金 ＋ 期貨未實現損益。期貨保證金依先進先出，平倉後就不再計入。<br>' +
     '• 期貨保證金：記錄時自動帶入期交所公告的原始保證金（個股期 = 公告比例 × 成交價 × 契約規模），可改成券商實收金額。沒填的部位以期交所公告值即時估算。期交所調整時，已記錄的不會自動改。<br>' +
     '• 期貨到期結算時，請用最後結算價記一筆平倉。<br>' +
-    '• 除權息日期來自證交所、櫃買中心的除權息預告表，只顯示還沒到的。要在除權息日前一個交易日（含）以前買進才領得到。預估金額 = 每股股利 × 目前股數，實際以公司公告和券商入帳為準；ETF 公告實際金額前會顯示「待公告」。</div>';
+    '• 除權息日期來自證交所、櫃買中心的除權息預告表，只顯示還沒到的。要在除權息日前一個交易日（含）以前買進才領得到。預估金額 = 每股股利 × 目前股數，實際以公司公告和券商入帳為準；ETF 公告實際金額前會顯示「待公告」。<br>' +
+    '• 個股期配息：期貨不會發現金股利，期交所會在除息日開盤前直接調整權益數（前一個交易日收盤還留倉才算）：多單加、空單扣，每口 = 每股現金股利 × 契約股數（一般 2,000 股，小型 100 股）。持倉和期貨總覽會顯示入帳日和金額；契約在除息日前就到期的不會調整。</div>';
   html += '<div class="sub" style="text-align:center;margin:18px 0">程式版本 ' + APP_VERSION + '</div>';
   return html;
 }
